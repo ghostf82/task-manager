@@ -51,6 +51,9 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   .mcw-btn{border:0;border-radius:999px;padding:12px 24px;font:inherit;font-weight:700;color:#fff;cursor:pointer}
   .mcw-ok{background:#12803f}.mcw-no{background:#c62828}
   .mcw-toast{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);z-index:2147483002;background:#c62828;color:#fff;padding:8px 16px;border-radius:999px;font:14px system-ui,sans-serif}
+  .mcw-diag{color:#999;font-size:11px;margin-top:8px;direction:ltr}
+  .mcw-hint{color:#b26a00;font-size:12px;margin-top:6px}
+  .mcw-tap{border:0;border-radius:999px;padding:8px 18px;font:inherit;font-weight:700;color:#fff;background:#12803f;cursor:pointer;margin-top:8px}
   `;
   document.head.appendChild(css);
 
@@ -59,6 +62,8 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   document.body.appendChild(root);
   const audio = document.createElement("audio");
   audio.autoplay = true;
+  audio.playsInline = true;
+  audio.setAttribute("playsinline", "");
   audio.style.display = "none";
   document.body.appendChild(audio);
 
@@ -85,6 +90,28 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   let signalTimer = 0;
   let iceState = "";
   let actx: AudioContext | null = null;
+  let iceRestarted = false;
+  let answerTimer = 0;
+  let statsTimer = 0;
+  let silentSince = 0;
+  let diagLine = "";
+
+  /* Serialize signals explicitly: old Safari turns raw RTCSessionDescription /
+     RTCIceCandidate objects into {} on JSON.stringify. */
+  function sigDesc(d: RTCSessionDescriptionInit): { type: string; sdp: string } {
+    return { type: String(d.type || ""), sdp: String(d.sdp || "") };
+  }
+  function sigCand(c: RTCIceCandidate): RTCIceCandidateInit {
+    return { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment };
+  }
+  function parseDesc(p: unknown): RTCSessionDescriptionInit | null {
+    const d = p as RTCSessionDescriptionInit | null;
+    return d && typeof d.type === "string" && typeof d.sdp === "string" && d.sdp ? d : null;
+  }
+  function parseCand(p: unknown): RTCIceCandidateInit | null {
+    const c = p as RTCIceCandidateInit | null;
+    return c && typeof c.candidate === "string" ? c : null;
+  }
 
   /* One shared AudioContext. Browsers start it suspended until a user gesture;
      the first tap anywhere resumes it so rings become audible. */
@@ -188,6 +215,23 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       no.onclick = () => void hang(st.p === "in" ? "reject" : st.p === "out" ? "cancel" : "end");
       act.appendChild(no);
       card.appendChild(act);
+      if (st.p === "act") {
+        card.appendChild(el("div", "mcw-diag", diagLine));
+        const tap = el("button", "mcw-tap", "اضغط لتشغيل الصوت");
+        tap.type = "button";
+        tap.id = "mcw-tap";
+        tap.style.display = "none";
+        tap.onclick = () => {
+          void ringCtx();
+          void audio.play().catch(() => undefined);
+          tap.style.display = "none";
+        };
+        card.appendChild(tap);
+        const hint = el("div", "mcw-hint", "الاتصال متصل لكن لا يصل صوت من الطرف الآخر");
+        hint.id = "mcw-hint";
+        hint.style.display = "none";
+        card.appendChild(hint);
+      }
       ov.appendChild(card);
       root.appendChild(ov);
     }
@@ -285,6 +329,13 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     ringback.stopped = true;
     window.clearInterval(signalTimer);
     signalTimer = 0;
+    window.clearTimeout(answerTimer);
+    answerTimer = 0;
+    window.clearInterval(statsTimer);
+    statsTimer = 0;
+    silentSince = 0;
+    diagLine = "";
+    iceRestarted = false;
     pc?.close();
     pc = null;
     stream?.getTracks().forEach((t) => t.stop());
@@ -325,10 +376,52 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     return RTC;
   }
 
+  function startStats(id: string) {
+    window.clearInterval(statsTimer);
+    statsTimer = window.setInterval(async () => {
+      const p = pc;
+      if (!p || st.p !== "act") return;
+      try {
+        let inBytes = 0;
+        let outBytes = 0;
+        let mic = 0;
+        let path = "";
+        const stats = await p.getStats();
+        stats.forEach((r) => {
+          const row = r as unknown as Record<string, unknown>;
+          if (row.type === "inbound-rtp" && row.kind === "audio") inBytes += Number(row.bytesReceived) || 0;
+          if (row.type === "outbound-rtp" && row.kind === "audio") {
+            outBytes += Number(row.bytesSent) || 0;
+            mic = Math.round((Number(row.audioLevel) || 0) * 100);
+          }
+          if (row.type === "candidate-pair" && row.nominated && row.state === "succeeded") {
+            const loc = stats.get(String(row.localCandidateId)) as unknown as Record<string, unknown> | undefined;
+            if (loc && typeof loc.candidateType === "string") path = loc.candidateType;
+          }
+        });
+        diagLine = `ice:${p.iceConnectionState} path:${path || "-"} mic:${mic}% in:${Math.round(inBytes / 1024)}KB out:${Math.round(outBytes / 1024)}KB spk:${audio.paused ? "off" : "on"}`;
+        const d = root.querySelector("#mcw-diag");
+        if (d) d.textContent = diagLine;
+        const tap = root.querySelector<HTMLElement>("#mcw-tap");
+        if (tap) tap.style.display = audio.paused && audio.srcObject ? "" : "none";
+        if (iceConnected() && inBytes === 0) {
+          if (!silentSince) silentSince = Date.now();
+        } else {
+          silentSince = 0;
+        }
+        const hint = root.querySelector<HTMLElement>("#mcw-hint");
+        if (hint) hint.style.display = silentSince && Date.now() - silentSince > 6000 ? "" : "none";
+      } catch {
+        /* stats unsupported */
+      }
+      void id;
+    }, 3000);
+  }
+
   function mkPeer(id: string, cfg: RTCConfiguration) {
     const p = new RTCPeerConnection(cfg);
     p.onicecandidate = (e) => {
-      if (e.candidate) void api("signal", { call_id: id, kind: "candidate", payload: e.candidate.toJSON() }).catch(() => undefined);
+      if (e.candidate) void api("signal", { call_id: id, kind: "candidate", payload: sigCand(e.candidate) }).catch(() => undefined);
     };
     p.ontrack = (e) => {
       if (e.streams[0]) {
@@ -341,20 +434,28 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       if (iceConnected()) {
         void audio.play().catch(() => undefined);
       } else if (iceState === "failed") {
-        /* Try to recover on a new path before giving up. */
-        try {
-          p.restartIce();
-        } catch {
-          /* unsupported */
-        }
-        window.setTimeout(() => {
-          if (st.p !== "idle" && p.iceConnectionState === "failed") {
-            const s = st;
-            const id = s.p === "in" ? s.call.call_id : s.id;
-            void api("signal", { call_id: id, kind: "end" }).catch(() => undefined);
-            idle("تعذّر توصيل الصوت، تحقق من الشبكة");
+        /* One ICE restart on a new path; after that, fail clearly. */
+        if (!iceRestarted) {
+          iceRestarted = true;
+          try {
+            p.restartIce();
+          } catch {
+            /* unsupported */
           }
-        }, 8000);
+          window.setTimeout(() => {
+            if (st.p !== "idle" && p.iceConnectionState === "failed") {
+              const s = st;
+              const cid = s.p === "in" ? s.call.call_id : s.id;
+              void api("signal", { call_id: cid, kind: "end" }).catch(() => undefined);
+              idle("تعذّر توصيل الصوت، تحقق من الشبكة");
+            }
+          }, 8000);
+        } else {
+          const s = st;
+          const cid = s.p === "in" ? s.call.call_id : s.id;
+          void api("signal", { call_id: cid, kind: "end" }).catch(() => undefined);
+          idle("تعذّر توصيل الصوت، تحقق من الشبكة");
+        }
       }
       render();
     };
@@ -375,30 +476,37 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     }
     if (!pc) return;
     if (kind === "offer") {
-      await pc.setRemoteDescription(payload as RTCSessionDescriptionInit);
+      const desc = parseDesc(payload);
+      if (!desc || pc.remoteDescription) return;
+      await pc.setRemoteDescription(desc);
       await flush();
       const ans = await pc.createAnswer();
       await pc.setLocalDescription(ans);
       const s = st;
       if (s.p === "in") {
-        await api("signal", { call_id: s.call.call_id, kind: "answer", payload: ans });
+        await api("signal", { call_id: s.call.call_id, kind: "answer", payload: sigDesc(ans) });
         await api("signal", { call_id: s.call.call_id, kind: "accept" });
         st = { p: "act", id: s.call.call_id, name: s.call.caller_name || "عضو", at: Date.now() };
-        startSignalPoll();
+        startStats(s.call.call_id);
         render();
       }
     } else if (kind === "answer") {
-      await pc.setRemoteDescription(payload as RTCSessionDescriptionInit);
+      const desc = parseDesc(payload);
+      if (!desc || pc.remoteDescription) return;
+      await pc.setRemoteDescription(desc);
       await flush();
       const s = st;
       if (s.p === "out") {
         ringback.stopped = true;
         st = { p: "act", id: s.id, name: s.name, at: Date.now() };
+        startStats(s.id);
         render();
       }
     } else if (kind === "candidate") {
-      if (pc.remoteDescription) await pc.addIceCandidate(payload as RTCIceCandidateInit).catch(() => undefined);
-      else pending.push(payload as RTCIceCandidateInit);
+      const cand = parseCand(payload);
+      if (!cand) return;
+      if (pc.remoteDescription) await pc.addIceCandidate(cand).catch(() => undefined);
+      else pending.push(cand);
     }
   }
 
@@ -406,9 +514,10 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     window.clearInterval(signalTimer);
     signalTimer = window.setInterval(async () => {
       const s = st;
-      if (s.p === "idle" || s.p === "in") return;
+      if (s.p === "idle") return;
       try {
-        const rows = await api<Sig[]>("poll", { call_id: s.id, after: lastSig });
+        const id = s.p === "in" ? s.call.call_id : s.id;
+        const rows = await api<Sig[]>("poll", { call_id: id, after: lastSig });
         for (const r of rows) {
           lastSig = Math.max(lastSig, Number(r.id));
           if (r.sender_id === me) continue;
@@ -431,12 +540,19 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       stream.getTracks().forEach((t) => p.addTrack(t, stream as MediaStream));
       const offer = await p.createOffer();
       await p.setLocalDescription(offer);
-      await api("signal", { call_id: r.call_id, kind: "offer", payload: offer });
+      await api("signal", { call_id: r.call_id, kind: "offer", payload: sigDesc(offer) });
       panelOpen = false;
       st = { p: "out", id: r.call_id, name };
       ringback = { stopped: false };
       ringbackLoop(ringback);
       startSignalPoll();
+      /* No answer within 45s: cancel and reset. */
+      answerTimer = window.setTimeout(() => {
+        if (st.p === "out") {
+          void api("signal", { call_id: r.call_id, kind: "cancel" }).catch(() => undefined);
+          idle("لم يتم الرد");
+        }
+      }, 45000);
       render();
     } catch (e) {
       cleanup();
@@ -453,11 +569,13 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const p = mkPeer(s.call.call_id, await rtcConfig());
       stream.getTracks().forEach((t) => p.addTrack(t, stream as MediaStream));
+      startSignalPoll();
       const rows = await api<Sig[]>("poll", { call_id: s.call.call_id, after: 0 });
       for (const r of rows) {
         lastSig = Math.max(lastSig, Number(r.id));
         if (r.sender_id === me) continue;
-        if (r.kind === "offer" || r.kind === "candidate") await apply(r.kind, r.payload);
+        if (st.p !== "in") break;
+        await apply(r.kind, r.payload);
       }
     } catch (e) {
       idle(e instanceof DOMException && e.name === "NotAllowedError" ? "الميكروفون غير مسموح" : "تعذّر قبول المكالمة");
