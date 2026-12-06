@@ -442,17 +442,15 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
             /* unsupported */
           }
           window.setTimeout(() => {
-            if (st.p !== "idle" && p.iceConnectionState === "failed") {
-              const s = st;
-              const cid = s.p === "in" ? s.call.call_id : s.id;
+            const cid = st.p === "in" ? st.call.call_id : st.p === "idle" ? null : st.id;
+            if (cid && p.iceConnectionState === "failed") {
               void api("signal", { call_id: cid, kind: "end" }).catch(() => undefined);
               idle("تعذّر توصيل الصوت، تحقق من الشبكة");
             }
           }, 8000);
         } else {
-          const s = st;
-          const cid = s.p === "in" ? s.call.call_id : s.id;
-          void api("signal", { call_id: cid, kind: "end" }).catch(() => undefined);
+          const cid = st.p === "in" ? st.call.call_id : st.p === "idle" ? null : st.id;
+          if (cid) void api("signal", { call_id: cid, kind: "end" }).catch(() => undefined);
           idle("تعذّر توصيل الصوت، تحقق من الشبكة");
         }
       }
