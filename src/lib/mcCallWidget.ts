@@ -1,0 +1,413 @@
+/* Voice call widget shared by the platform programs. Talks to the program's own /api/mc endpoint. */
+type Headers = Record<string, string>;
+type GetHeaders = () => Promise<Headers | null> | Headers | null;
+type Contact = { user_id: string; display_name: string; username?: string; online?: boolean };
+type Incoming = { call_id: string; caller_id: string; caller_name: string | null };
+type Sig = { id: number | string; sender_id: string; kind: string; payload: unknown };
+
+const RTC: RTCConfiguration = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] };
+let started = false;
+
+export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): void {
+  if (started || typeof document === "undefined") return;
+  started = true;
+  const w = window as unknown as { AudioContext: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
+
+  async function api<T>(op: string, extra: Record<string, unknown> = {}): Promise<T> {
+    const h = await getHeaders();
+    if (!h) throw Object.assign(new Error("mc 401"), { status: 401 });
+    const res = await fetch(endpoint, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...h },
+      body: JSON.stringify({ op, ...extra }),
+    });
+    if (!res.ok) throw Object.assign(new Error("mc " + res.status), { status: res.status });
+    return (await res.json()) as T;
+  }
+
+  const css = document.createElement("style");
+  css.textContent = `
+  .mcw-fab{position:fixed;bottom:16px;inset-inline-start:16px;z-index:2147483000;width:48px;height:48px;border-radius:50%;border:0;background:#12803f;color:#fff;font-size:22px;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.3)}
+  .mcw-panel{position:fixed;bottom:72px;inset-inline-start:16px;z-index:2147483000;width:min(320px,calc(100vw - 32px));max-height:60vh;display:flex;flex-direction:column;gap:8px;background:#fff;color:#222;border:1px solid #ddd;border-radius:14px;padding:12px;box-shadow:0 12px 30px rgba(0,0,0,.25);font:14px/1.5 system-ui,sans-serif;direction:rtl}
+  .mcw-panel input[type=text]{border:1px solid #ccc;border-radius:8px;padding:6px 8px;font:inherit}
+  .mcw-list{overflow:auto;display:flex;flex-direction:column;gap:4px}
+  .mcw-row{display:flex;align-items:center;gap:8px;border:1px solid #eee;border-radius:10px;padding:6px 8px;background:#fafafa}
+  .mcw-row b{flex:1;font-weight:600}
+  .mcw-row button{border:1px solid #12803f;background:#eaf6ef;color:#12603a;border-radius:8px;padding:4px 10px;font:inherit;cursor:pointer}
+  .mcw-ov{position:fixed;inset:0;z-index:2147483001;background:rgba(20,20,20,.55);display:flex;align-items:center;justify-content:center;padding:16px;direction:rtl;font-family:system-ui,sans-serif}
+  .mcw-card{background:#fff;color:#222;border-radius:18px;padding:24px;width:min(320px,100%);text-align:center}
+  .mcw-ico{width:64px;height:64px;border-radius:50%;background:#dff3e8;color:#12603a;font-size:30px;display:flex;align-items:center;justify-content:center;margin:0 auto 10px}
+  .mcw-name{font-size:20px;font-weight:700}
+  .mcw-sub{color:#666;margin:4px 0 16px}
+  .mcw-act{display:flex;gap:14px;justify-content:center}
+  .mcw-btn{border:0;border-radius:999px;padding:12px 24px;font:inherit;font-weight:700;color:#fff;cursor:pointer}
+  .mcw-ok{background:#12803f}.mcw-no{background:#c62828}
+  .mcw-toast{position:fixed;bottom:80px;left:50%;transform:translateX(-50%);z-index:2147483002;background:#c62828;color:#fff;padding:8px 16px;border-radius:999px;font:14px system-ui,sans-serif}
+  `;
+  document.head.appendChild(css);
+
+  const root = document.createElement("div");
+  root.setAttribute("data-testid", "mcw-root");
+  document.body.appendChild(root);
+  const audio = document.createElement("audio");
+  audio.autoplay = true;
+  audio.style.display = "none";
+  document.body.appendChild(audio);
+
+  type State =
+    | { p: "idle" }
+    | { p: "out"; id: string; name: string }
+    | { p: "in"; call: Incoming }
+    | { p: "act"; id: string; name: string; at: number };
+  let st: State = { p: "idle" };
+  let enabled = false;
+  let panelOpen = false;
+  let contacts: Contact[] = [];
+  let callers: Record<string, string> = {};
+  let onlyCallers = false;
+  let query = "";
+  let toast = "";
+  let me = "";
+  let pc: RTCPeerConnection | null = null;
+  let stream: MediaStream | null = null;
+  let lastSig = 0;
+  let pending: RTCIceCandidateInit[] = [];
+  let ring = { stopped: true };
+  let signalTimer = 0;
+
+  const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+
+  function render() {
+    root.textContent = "";
+    if (!enabled) return;
+    const fab = el("button", "mcw-fab", "☎");
+    fab.type = "button";
+    fab.setAttribute("aria-label", "مكالمة صوتية");
+    fab.setAttribute("data-testid", "mcw-fab");
+    fab.onclick = () => {
+      panelOpen = !panelOpen;
+      if (panelOpen) void loadContacts();
+      render();
+    };
+    root.appendChild(fab);
+    if (panelOpen && st.p === "idle") {
+      const panel = el("div", "mcw-panel");
+      panel.setAttribute("role", "dialog");
+      panel.appendChild(el("strong", "", "مكالمة صوتية مع الزملاء"));
+      const q = el("input");
+      q.type = "text";
+      q.placeholder = "بحث عن زميل";
+      q.value = query;
+      q.oninput = () => {
+        query = q.value;
+        renderList();
+      };
+      panel.appendChild(q);
+      const lab = el("label");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.checked = onlyCallers;
+      cb.onchange = () => {
+        onlyCallers = cb.checked;
+        renderList();
+      };
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(" المتصلون بي فقط"));
+      panel.appendChild(lab);
+      const list = el("div", "mcw-list");
+      list.setAttribute("data-testid", "mcw-list");
+      panel.appendChild(list);
+      root.appendChild(panel);
+      renderList();
+    }
+    if (st.p !== "idle") {
+      const ov = el("div", "mcw-ov");
+      ov.setAttribute("role", "dialog");
+      ov.setAttribute("data-testid", "mcw-call");
+      const card = el("div", "mcw-card");
+      card.appendChild(el("div", "mcw-ico", "☎"));
+      card.appendChild(el("div", "mcw-name", st.p === "in" ? st.call.caller_name || "عضو" : st.name));
+      const sub = el("div", "mcw-sub");
+      sub.id = "mcw-sub";
+      sub.textContent = st.p === "out" ? "جارٍ الاتصال…" : st.p === "in" ? "مكالمة واردة" : fmt();
+      card.appendChild(sub);
+      const act = el("div", "mcw-act");
+      if (st.p === "in") {
+        const ok = el("button", "mcw-btn mcw-ok", "قبول");
+        ok.type = "button";
+        ok.onclick = () => void accept();
+        act.appendChild(ok);
+      }
+      const no = el("button", "mcw-btn mcw-no", st.p === "in" ? "رفض" : "إنهاء");
+      no.type = "button";
+      no.onclick = () => void hang(st.p === "in" ? "reject" : st.p === "out" ? "cancel" : "end");
+      act.appendChild(no);
+      card.appendChild(act);
+      ov.appendChild(card);
+      root.appendChild(ov);
+    }
+    if (toast && st.p === "idle") {
+      const t = el("div", "mcw-toast", toast);
+      t.onclick = () => {
+        toast = "";
+        render();
+      };
+      root.appendChild(t);
+    }
+  }
+
+  function fmt() {
+    if (st.p !== "act") return "";
+    const s = Math.floor((Date.now() - st.at) / 1000);
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  function renderList() {
+    const list = root.querySelector(".mcw-list");
+    if (!list) return;
+    list.textContent = "";
+    const shown = contacts
+      .filter((c) => !query.trim() || c.display_name.includes(query.trim()))
+      .filter((c) => !onlyCallers || callers[c.user_id])
+      .map((c, i) => ({ c, i }))
+      .sort((a, b) => {
+        const x = callers[a.c.user_id] || "";
+        const y = callers[b.c.user_id] || "";
+        return x !== y ? (x < y ? 1 : -1) : a.i - b.i;
+      });
+    if (!shown.length) list.appendChild(el("small", "", "لا يوجد زملاء متاحون."));
+    for (const { c } of shown) {
+      const row = el("div", "mcw-row");
+      row.appendChild(el("b", "", c.display_name));
+      if (callers[c.user_id]) row.appendChild(el("small", "", "☎ اتصل بك"));
+      row.appendChild(el("small", "", c.online ? "● متصل" : "○ غير متصل"));
+      const b = el("button", "", "اتصال");
+      b.type = "button";
+      b.setAttribute("data-testid", "mcw-call-btn");
+      b.onclick = () => void call(c.user_id, c.display_name);
+      row.appendChild(b);
+      list.appendChild(row);
+    }
+  }
+
+  async function loadContacts() {
+    try {
+      const [c, k] = await Promise.all([api<Contact[]>("contacts"), api<{ user_id: string; last_call_at: string }[]>("callers")]);
+      contacts = c;
+      callers = Object.fromEntries(k.map((r) => [r.user_id, r.last_call_at]));
+      renderList();
+    } catch {
+      /* retry on next open */
+    }
+  }
+
+  function ringLoop(stop: { stopped: boolean }) {
+    if (stop.stopped) return;
+    try {
+      navigator.vibrate?.([400, 120, 400]);
+      const Ctx = w.AudioContext || w.webkitAudioContext;
+      if (Ctx) {
+        const ctx = new Ctx();
+        const note = (f: number, s: number, d: number) => {
+          const o = ctx.createOscillator();
+          const v = ctx.createGain();
+          o.frequency.value = f;
+          v.gain.setValueAtTime(0.0001, ctx.currentTime + s);
+          v.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + s + 0.02);
+          v.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + s + d);
+          o.connect(v);
+          v.connect(ctx.destination);
+          o.start(ctx.currentTime + s);
+          o.stop(ctx.currentTime + s + d + 0.05);
+        };
+        note(880, 0, 0.2);
+        note(660, 0.25, 0.3);
+        setTimeout(() => void ctx.close().catch(() => undefined), 1200);
+      }
+    } catch {
+      /* audio unavailable */
+    }
+    setTimeout(() => ringLoop(stop), 2500);
+  }
+
+  function cleanup() {
+    ring.stopped = true;
+    window.clearInterval(signalTimer);
+    signalTimer = 0;
+    pc?.close();
+    pc = null;
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
+    lastSig = 0;
+    pending = [];
+  }
+
+  function idle(msg = "") {
+    cleanup();
+    st = { p: "idle" };
+    toast = msg;
+    render();
+  }
+
+  async function hang(kind: "end" | "reject" | "cancel") {
+    const s = st;
+    if (s.p !== "idle") {
+      const id = s.p === "in" ? s.call.call_id : s.id;
+      await api("signal", { call_id: id, kind }).catch(() => undefined);
+    }
+    idle();
+  }
+
+  function mkPeer(id: string) {
+    const p = new RTCPeerConnection(RTC);
+    p.onicecandidate = (e) => {
+      if (e.candidate) void api("signal", { call_id: id, kind: "candidate", payload: e.candidate.toJSON() }).catch(() => undefined);
+    };
+    p.ontrack = (e) => {
+      if (e.streams[0]) {
+        audio.srcObject = e.streams[0];
+        void audio.play().catch(() => undefined);
+      }
+    };
+    pc = p;
+    return p;
+  }
+
+  async function flush() {
+    if (!pc || !pc.remoteDescription) return;
+    for (const c of pending) await pc.addIceCandidate(c).catch(() => undefined);
+    pending = [];
+  }
+
+  async function apply(kind: string, payload: unknown) {
+    if (kind === "end" || kind === "reject" || kind === "cancel") {
+      idle(kind === "reject" ? "تم رفض المكالمة" : "انتهت المكالمة");
+      return;
+    }
+    if (!pc) return;
+    if (kind === "offer") {
+      await pc.setRemoteDescription(payload as RTCSessionDescriptionInit);
+      await flush();
+      const ans = await pc.createAnswer();
+      await pc.setLocalDescription(ans);
+      const s = st;
+      if (s.p === "in") {
+        await api("signal", { call_id: s.call.call_id, kind: "answer", payload: ans });
+        await api("signal", { call_id: s.call.call_id, kind: "accept" });
+        st = { p: "act", id: s.call.call_id, name: s.call.caller_name || "عضو", at: Date.now() };
+        startSignalPoll();
+        render();
+      }
+    } else if (kind === "answer") {
+      await pc.setRemoteDescription(payload as RTCSessionDescriptionInit);
+      await flush();
+      const s = st;
+      if (s.p === "out") {
+        st = { p: "act", id: s.id, name: s.name, at: Date.now() };
+        render();
+      }
+    } else if (kind === "candidate") {
+      if (pc.remoteDescription) await pc.addIceCandidate(payload as RTCIceCandidateInit).catch(() => undefined);
+      else pending.push(payload as RTCIceCandidateInit);
+    }
+  }
+
+  function startSignalPoll() {
+    window.clearInterval(signalTimer);
+    signalTimer = window.setInterval(async () => {
+      const s = st;
+      if (s.p === "idle" || s.p === "in") return;
+      try {
+        const rows = await api<Sig[]>("poll", { call_id: s.id, after: lastSig });
+        for (const r of rows) {
+          lastSig = Math.max(lastSig, Number(r.id));
+          if (r.sender_id === me) continue;
+          await apply(r.kind, r.payload);
+        }
+      } catch {
+        /* retry */
+      }
+    }, 1500);
+  }
+
+  async function call(peer: string, name: string) {
+    if (st.p !== "idle") return;
+    toast = "";
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const r = await api<{ call_id: string; me: string }>("start", { callee: peer });
+      me = r.me || me;
+      const p = mkPeer(r.call_id);
+      stream.getTracks().forEach((t) => p.addTrack(t, stream as MediaStream));
+      const offer = await p.createOffer();
+      await p.setLocalDescription(offer);
+      await api("signal", { call_id: r.call_id, kind: "offer", payload: offer });
+      panelOpen = false;
+      st = { p: "out", id: r.call_id, name };
+      startSignalPoll();
+      render();
+    } catch (e) {
+      cleanup();
+      toast = e instanceof DOMException && e.name === "NotAllowedError" ? "الميكروفون غير مسموح" : "تعذّر بدء المكالمة";
+      render();
+    }
+  }
+
+  async function accept() {
+    const s = st;
+    if (s.p !== "in") return;
+    ring.stopped = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const p = mkPeer(s.call.call_id);
+      stream.getTracks().forEach((t) => p.addTrack(t, stream as MediaStream));
+      const rows = await api<Sig[]>("poll", { call_id: s.call.call_id, after: 0 });
+      for (const r of rows) {
+        lastSig = Math.max(lastSig, Number(r.id));
+        if (r.sender_id === me) continue;
+        if (r.kind === "offer" || r.kind === "candidate") await apply(r.kind, r.payload);
+      }
+    } catch (e) {
+      idle(e instanceof DOMException && e.name === "NotAllowedError" ? "الميكروفون غير مسموح" : "تعذّر قبول المكالمة");
+    }
+  }
+
+  async function tickIncoming() {
+    if (st.p !== "idle" || document.visibilityState !== "visible") return;
+    try {
+      const r = await api<{ me: string; incoming: Incoming | null }>("incoming");
+      me = r.me || me;
+      if (!enabled) {
+        enabled = true;
+        render();
+      }
+      if (r.incoming && st.p === "idle") {
+        ring = { stopped: false };
+        ringLoop(ring);
+        st = { p: "in", call: r.incoming };
+        render();
+      }
+    } catch (e) {
+      const status = (e as { status?: number }).status;
+      if ((status === 401 || status === 403 || status === 404) && enabled) {
+        enabled = false;
+        render();
+      }
+    }
+  }
+
+  window.setInterval(() => {
+    if (st.p === "act") {
+      const sub = document.getElementById("mcw-sub");
+      if (sub) sub.textContent = fmt();
+    }
+  }, 1000);
+  void tickIncoming();
+  window.setInterval(() => void tickIncoming(), 5000);
+}
