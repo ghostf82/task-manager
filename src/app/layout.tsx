@@ -48,6 +48,7 @@ export default async function RootLayout({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
         <AppFooter />
         <CallWidgetMount />
+        <a id="hr-back-fab" href="https://hr-reports-staging.netlify.app/" dir="rtl">العودة لمنصة البرامج &larr;</a>
       </body>
     </html>
   );

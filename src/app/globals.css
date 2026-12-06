@@ -196,3 +196,5 @@
   .min-h-screen { min-height: calc(100vh / 0.8); }
   .h-screen { height: calc(100vh / 0.8); }
 }
+
+#hr-back-fab{display:none}@media(max-width:640px){#hr-back-fab{display:flex;position:fixed;bottom:10px;left:50%;transform:translateX(-50%);z-index:2147483000;align-items:center;height:32px;padding:0 14px;border-radius:999px;background:#0b2a44;color:#fff;font:700 13px/1 system-ui,sans-serif;text-decoration:none;box-shadow:0 4px 14px rgba(0,0,0,.3);white-space:nowrap}body{padding-bottom:50px}}
