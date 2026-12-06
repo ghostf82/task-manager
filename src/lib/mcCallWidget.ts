@@ -74,7 +74,34 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   let lastSig = 0;
   let pending: RTCIceCandidateInit[] = [];
   let ring = { stopped: true };
+  let ringback = { stopped: true };
   let signalTimer = 0;
+  let actx: AudioContext | null = null;
+
+  /* One shared AudioContext. Browsers start it suspended until a user gesture;
+     the first tap anywhere resumes it so rings become audible. */
+  function ringCtx(): AudioContext | null {
+    if (!actx) {
+      const Ctx = w.AudioContext || w.webkitAudioContext;
+      actx = Ctx ? new Ctx() : null;
+    }
+    if (actx && actx.state === "suspended") void actx.resume().catch(() => undefined);
+    return actx;
+  }
+  document.addEventListener("pointerdown", () => void ringCtx(), { capture: true });
+
+  function tone(ctx: AudioContext, f: number, s: number, d: number, peak = 0.06): void {
+    const o = ctx.createOscillator();
+    const v = ctx.createGain();
+    o.frequency.value = f;
+    v.gain.setValueAtTime(0.0001, ctx.currentTime + s);
+    v.gain.exponentialRampToValueAtTime(peak, ctx.currentTime + s + 0.02);
+    v.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + s + d);
+    o.connect(v);
+    v.connect(ctx.destination);
+    o.start(ctx.currentTime + s);
+    o.stop(ctx.currentTime + s + d + 0.05);
+  }
 
   const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => {
     const e = document.createElement(tag);
@@ -211,24 +238,10 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     if (stop.stopped) return;
     try {
       navigator.vibrate?.([400, 120, 400]);
-      const Ctx = w.AudioContext || w.webkitAudioContext;
-      if (Ctx) {
-        const ctx = new Ctx();
-        const note = (f: number, s: number, d: number) => {
-          const o = ctx.createOscillator();
-          const v = ctx.createGain();
-          o.frequency.value = f;
-          v.gain.setValueAtTime(0.0001, ctx.currentTime + s);
-          v.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + s + 0.02);
-          v.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + s + d);
-          o.connect(v);
-          v.connect(ctx.destination);
-          o.start(ctx.currentTime + s);
-          o.stop(ctx.currentTime + s + d + 0.05);
-        };
-        note(880, 0, 0.2);
-        note(660, 0.25, 0.3);
-        setTimeout(() => void ctx.close().catch(() => undefined), 1200);
+      const ctx = ringCtx();
+      if (ctx) {
+        tone(ctx, 880, 0, 0.2);
+        tone(ctx, 660, 0.25, 0.3);
       }
     } catch {
       /* audio unavailable */
@@ -236,8 +249,24 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     setTimeout(() => ringLoop(stop), 2500);
   }
 
+  /* Caller side: classic ringback, one second of dual tone every four seconds. */
+  function ringbackLoop(stop: { stopped: boolean }) {
+    if (stop.stopped) return;
+    try {
+      const ctx = ringCtx();
+      if (ctx) {
+        tone(ctx, 440, 0, 1.0, 0.045);
+        tone(ctx, 480, 0, 1.0, 0.045);
+      }
+    } catch {
+      /* audio unavailable */
+    }
+    setTimeout(() => ringbackLoop(stop), 4000);
+  }
+
   function cleanup() {
     ring.stopped = true;
+    ringback.stopped = true;
     window.clearInterval(signalTimer);
     signalTimer = 0;
     pc?.close();
@@ -309,6 +338,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       await flush();
       const s = st;
       if (s.p === "out") {
+        ringback.stopped = true;
         st = { p: "act", id: s.id, name: s.name, at: Date.now() };
         render();
       }
@@ -350,6 +380,8 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       await api("signal", { call_id: r.call_id, kind: "offer", payload: offer });
       panelOpen = false;
       st = { p: "out", id: r.call_id, name };
+      ringback = { stopped: false };
+      ringbackLoop(ringback);
       startSignalPoll();
       render();
     } catch (e) {
