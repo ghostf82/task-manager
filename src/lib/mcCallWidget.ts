@@ -6,6 +6,13 @@ type Incoming = { call_id: string; caller_id: string; caller_name: string | null
 type Sig = { id: number | string; sender_id: string; kind: string; payload: unknown };
 
 const RTC: RTCConfiguration = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] };
+
+/* TURN relay config comes from the server (env-managed); STUN-only is the fallback. */
+let iceCache: RTCConfiguration | null = null;
+let rtcConfigFn: (() => Promise<RTCConfiguration>) | null = null;
+export function setRtcConfigLoader(fn: () => Promise<RTCConfiguration>): void {
+  rtcConfigFn = fn;
+}
 let started = false;
 
 export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): void {
@@ -76,6 +83,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   let ring = { stopped: true };
   let ringback = { stopped: true };
   let signalTimer = 0;
+  let iceState = "";
   let actx: AudioContext | null = null;
 
   /* One shared AudioContext. Browsers start it suspended until a user gesture;
@@ -88,7 +96,11 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     if (actx && actx.state === "suspended") void actx.resume().catch(() => undefined);
     return actx;
   }
-  document.addEventListener("pointerdown", () => void ringCtx(), { capture: true });
+  document.addEventListener("pointerdown", () => {
+    void ringCtx();
+    /* Remote audio can be blocked by autoplay rules; retry on the first tap. */
+    if (audio.srcObject) void audio.play().catch(() => undefined);
+  }, { capture: true });
 
   function tone(ctx: AudioContext, f: number, s: number, d: number, peak = 0.06): void {
     const o = ctx.createOscillator();
@@ -162,7 +174,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       card.appendChild(el("div", "mcw-name", st.p === "in" ? st.call.caller_name || "عضو" : st.name));
       const sub = el("div", "mcw-sub");
       sub.id = "mcw-sub";
-      sub.textContent = st.p === "out" ? "جارٍ الاتصال…" : st.p === "in" ? "مكالمة واردة" : fmt();
+      sub.textContent = st.p === "out" ? "جارٍ الاتصال…" : st.p === "in" ? "مكالمة واردة" : iceConnected() ? fmt() : "جارٍ توصيل الصوت…";
       card.appendChild(sub);
       const act = el("div", "mcw-act");
       if (st.p === "in") {
@@ -187,6 +199,10 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       };
       root.appendChild(t);
     }
+  }
+
+  function iceConnected() {
+    return iceState === "connected" || iceState === "completed";
   }
 
   function fmt() {
@@ -275,6 +291,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     stream = null;
     lastSig = 0;
     pending = [];
+    iceState = "";
   }
 
   function idle(msg = "") {
@@ -293,8 +310,23 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     idle();
   }
 
-  function mkPeer(id: string) {
-    const p = new RTCPeerConnection(RTC);
+  async function rtcConfig(): Promise<RTCConfiguration> {
+    if (iceCache) return iceCache;
+    try {
+      const r = rtcConfigFn ? await rtcConfigFn() : await api<{ iceServers?: RTCIceServer[] }>("ice");
+      if (r && Array.isArray(r.iceServers) && r.iceServers.length) {
+        iceCache = { iceServers: r.iceServers };
+        return iceCache;
+      }
+    } catch {
+      /* keep fallback */
+    }
+    iceCache = RTC;
+    return RTC;
+  }
+
+  function mkPeer(id: string, cfg: RTCConfiguration) {
+    const p = new RTCPeerConnection(cfg);
     p.onicecandidate = (e) => {
       if (e.candidate) void api("signal", { call_id: id, kind: "candidate", payload: e.candidate.toJSON() }).catch(() => undefined);
     };
@@ -303,6 +335,28 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
         audio.srcObject = e.streams[0];
         void audio.play().catch(() => undefined);
       }
+    };
+    p.oniceconnectionstatechange = () => {
+      iceState = p.iceConnectionState;
+      if (iceConnected()) {
+        void audio.play().catch(() => undefined);
+      } else if (iceState === "failed") {
+        /* Try to recover on a new path before giving up. */
+        try {
+          p.restartIce();
+        } catch {
+          /* unsupported */
+        }
+        window.setTimeout(() => {
+          if (st.p !== "idle" && p.iceConnectionState === "failed") {
+            const s = st;
+            const id = s.p === "in" ? s.call.call_id : s.id;
+            void api("signal", { call_id: id, kind: "end" }).catch(() => undefined);
+            idle("تعذّر توصيل الصوت، تحقق من الشبكة");
+          }
+        }, 8000);
+      }
+      render();
     };
     pc = p;
     return p;
@@ -373,7 +427,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const r = await api<{ call_id: string; me: string }>("start", { callee: peer });
       me = r.me || me;
-      const p = mkPeer(r.call_id);
+      const p = mkPeer(r.call_id, await rtcConfig());
       stream.getTracks().forEach((t) => p.addTrack(t, stream as MediaStream));
       const offer = await p.createOffer();
       await p.setLocalDescription(offer);
@@ -397,7 +451,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     ring.stopped = true;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const p = mkPeer(s.call.call_id);
+      const p = mkPeer(s.call.call_id, await rtcConfig());
       stream.getTracks().forEach((t) => p.addTrack(t, stream as MediaStream));
       const rows = await api<Sig[]>("poll", { call_id: s.call.call_id, after: 0 });
       for (const r of rows) {
@@ -437,7 +491,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   window.setInterval(() => {
     if (st.p === "act") {
       const sub = document.getElementById("mcw-sub");
-      if (sub) sub.textContent = fmt();
+      if (sub) sub.textContent = iceConnected() ? fmt() : "جارٍ توصيل الصوت…";
     }
   }, 1000);
   void tickIncoming();
