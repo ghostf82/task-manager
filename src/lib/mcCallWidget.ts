@@ -62,7 +62,6 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   document.body.appendChild(root);
   const audio = document.createElement("audio");
   audio.autoplay = true;
-  audio.playsInline = true;
   audio.setAttribute("playsinline", "");
   audio.style.display = "none";
   document.body.appendChild(audio);
