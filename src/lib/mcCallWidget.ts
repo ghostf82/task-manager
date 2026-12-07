@@ -371,8 +371,41 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
     } catch {
       /* keep fallback */
     }
-    iceCache = RTC;
+    /* Do not cache the STUN-only fallback: the next call asks the server again. */
     return RTC;
+  }
+
+  /* Send a signal with retries so one network hiccup never drops a route silently. */
+  async function sendSig(id: string, kind: string, payload?: unknown) {
+    let lastErr: unknown;
+    for (let i = 0; i < 4; i++) {
+      try {
+        await api("signal", payload === undefined ? { call_id: id, kind } : { call_id: id, kind, payload });
+        return;
+      } catch (e) {
+        lastErr = e;
+        if ((e as { status?: number }).status === 401) break;
+        await new Promise((r) => window.setTimeout(r, 400 * (i + 1)));
+      }
+    }
+    throw lastErr;
+  }
+
+  /* Wait (max ms) until this side finished collecting its routes, so they travel inside the offer/answer too. */
+  function gathered(p: RTCPeerConnection, ms: number): Promise<void> {
+    if (p.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((res) => {
+      const t = window.setTimeout(done, ms);
+      function done() {
+        window.clearTimeout(t);
+        p.removeEventListener("icegatheringstatechange", chk);
+        res();
+      }
+      function chk() {
+        if (p.iceGatheringState === "complete") done();
+      }
+      p.addEventListener("icegatheringstatechange", chk);
+    });
   }
 
   function startStats(id: string) {
@@ -420,7 +453,7 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
   function mkPeer(id: string, cfg: RTCConfiguration) {
     const p = new RTCPeerConnection(cfg);
     p.onicecandidate = (e) => {
-      if (e.candidate) void api("signal", { call_id: id, kind: "candidate", payload: sigCand(e.candidate) }).catch(() => undefined);
+      if (e.candidate) void sendSig(id, "candidate", sigCand(e.candidate)).catch(() => undefined);
     };
     p.ontrack = (e) => {
       if (e.streams[0]) {
@@ -437,6 +470,9 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
         if (!iceRestarted) {
           iceRestarted = true;
           try {
+            /* Second chance: force the relay (TURN over TCP/TLS 443 also works on strict office networks). */
+            const conf = p.getConfiguration();
+            p.setConfiguration({ ...conf, iceTransportPolicy: "relay" });
             p.restartIce();
           } catch {
             /* unsupported */
@@ -479,9 +515,10 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       await flush();
       const ans = await pc.createAnswer();
       await pc.setLocalDescription(ans);
+      await gathered(pc, 3000);
       const s = st;
       if (s.p === "in") {
-        await api("signal", { call_id: s.call.call_id, kind: "answer", payload: sigDesc(ans) });
+        await api("signal", { call_id: s.call.call_id, kind: "answer", payload: sigDesc(pc.localDescription || ans) });
         await api("signal", { call_id: s.call.call_id, kind: "accept" });
         st = { p: "act", id: s.call.call_id, name: s.call.caller_name || "عضو", at: Date.now() };
         startStats(s.call.call_id);
@@ -537,7 +574,8 @@ export function startCallWidget(getHeaders: GetHeaders, endpoint = "/api/mc"): v
       stream.getTracks().forEach((t) => p.addTrack(t, stream as MediaStream));
       const offer = await p.createOffer();
       await p.setLocalDescription(offer);
-      await api("signal", { call_id: r.call_id, kind: "offer", payload: sigDesc(offer) });
+      await gathered(p, 3000);
+      await api("signal", { call_id: r.call_id, kind: "offer", payload: sigDesc(p.localDescription || offer) });
       panelOpen = false;
       st = { p: "out", id: r.call_id, name };
       ringback = { stopped: false };
